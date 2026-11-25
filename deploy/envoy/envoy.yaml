@@ -1,0 +1,75 @@
+# Envoy is the single front door: gRPC RPC, the dashboard's JSON API and the
+# React UI all enter on :8000. Envoy admin is on :9901.
+static_resources:
+  listeners:
+    - name: ingress
+      address: { socket_address: { address: 0.0.0.0, port_value: 8000 } }
+      filter_chains:
+        - filters:
+            - name: envoy.filters.network.http_connection_manager
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+                stat_prefix: ingress
+                codec_type: AUTO
+                http_filters:
+                  - name: envoy.filters.http.router
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+                route_config:
+                  name: local
+                  virtual_hosts:
+                    - name: all
+                      domains: ["*"]
+                      routes:
+                        # gRPC: /payments.v1.Payments/CreatePayment etc.
+                        - match: { prefix: "/payments.v1.Payments/", grpc: {} }
+                          route:
+                            cluster: payments_grpc
+                            timeout: 10s
+                            retry_policy:
+                              retry_on: "unavailable,connect-failure"
+                              num_retries: 2
+                        # Dashboard JSON API: /api/v1/... -> payments-api /v1/...
+                        - match: { prefix: "/api/" }
+                          route:
+                            cluster: payments_http
+                            prefix_rewrite: "/"
+                            timeout: 10s
+                        # Everything else is the React app.
+                        - match: { prefix: "/" }
+                          route: { cluster: dashboard }
+  clusters:
+    - name: payments_grpc
+      type: STRICT_DNS
+      lb_policy: ROUND_ROBIN
+      typed_extension_protocol_options:
+        envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
+          "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
+          explicit_http_config: { http2_protocol_options: {} }
+      health_checks:
+        - timeout: 2s
+          interval: 5s
+          unhealthy_threshold: 2
+          healthy_threshold: 1
+          grpc_health_check: {}
+      load_assignment:
+        cluster_name: payments_grpc
+        endpoints:
+          - lb_endpoints:
+              - endpoint: { address: { socket_address: { address: payments-api, port_value: 9090 } } }
+    - name: payments_http
+      type: STRICT_DNS
+      load_assignment:
+        cluster_name: payments_http
+        endpoints:
+          - lb_endpoints:
+              - endpoint: { address: { socket_address: { address: payments-api, port_value: 8080 } } }
+    - name: dashboard
+      type: STRICT_DNS
+      load_assignment:
+        cluster_name: dashboard
+        endpoints:
+          - lb_endpoints:
+              - endpoint: { address: { socket_address: { address: dashboard, port_value: 80 } } }
+admin:
+  address: { socket_address: { address: 0.0.0.0, port_value: 9901 } }

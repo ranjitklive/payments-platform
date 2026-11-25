@@ -1,0 +1,131 @@
+apiVersion: v1
+kind: Namespace
+metadata: { name: payments }
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: { name: backing-services, namespace: payments }
+data:
+  # On AWS: MSK bootstrap brokers and Amazon Keyspaces / a Cassandra StatefulSet.
+  KAFKA_BROKERS: kafka.payments.svc.cluster.local:9092
+  CASSANDRA_HOSTS: cassandra.payments.svc.cluster.local
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: payments-api, namespace: payments }
+spec:
+  replicas: 3
+  selector: { matchLabels: { app: payments-api } }
+  template:
+    metadata: { labels: { app: payments-api } }
+    spec:
+      containers:
+        - name: payments-api
+          image: REGISTRY/payments-api:latest
+          envFrom: [{ configMapRef: { name: backing-services } }]
+          ports:
+            - { name: grpc, containerPort: 9090 }
+            - { name: http, containerPort: 8080 }
+          readinessProbe: { httpGet: { path: /healthz, port: http }, periodSeconds: 5 }
+          livenessProbe: { httpGet: { path: /healthz, port: http }, periodSeconds: 10 }
+          resources:
+            requests: { cpu: 100m, memory: 128Mi }
+            limits: { memory: 256Mi }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: payments-api, namespace: payments }
+spec:
+  selector: { app: payments-api }
+  ports:
+    - { name: grpc, port: 9090, targetPort: grpc, appProtocol: kubernetes.io/h2c }
+    - { name: http, port: 8080, targetPort: http }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: gateway-connector, namespace: payments }
+spec:
+  replicas: 2
+  selector: { matchLabels: { app: gateway-connector } }
+  template:
+    metadata: { labels: { app: gateway-connector } }
+    spec:
+      containers:
+        - name: gateway-connector
+          image: REGISTRY/gateway-connector:latest
+          envFrom: [{ configMapRef: { name: backing-services } }]
+          # PROCESSOR_URL points at the third party, reached over the
+          # datacenter cross-connect (see docs/datacenters.md).
+          resources:
+            requests: { cpu: 100m, memory: 64Mi }
+            limits: { memory: 128Mi }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: ledger, namespace: payments }
+spec:
+  replicas: 2
+  selector: { matchLabels: { app: ledger } }
+  template:
+    metadata: { labels: { app: ledger } }
+    spec:
+      containers:
+        - name: ledger
+          image: REGISTRY/ledger:latest
+          envFrom: [{ configMapRef: { name: backing-services } }]
+          resources:
+            requests: { cpu: 100m, memory: 64Mi }
+            limits: { memory: 128Mi }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: dashboard, namespace: payments }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: dashboard } }
+  template:
+    metadata: { labels: { app: dashboard } }
+    spec:
+      containers:
+        - name: dashboard
+          image: REGISTRY/dashboard:latest
+          ports: [{ containerPort: 80 }]
+---
+apiVersion: v1
+kind: Service
+metadata: { name: dashboard, namespace: payments }
+spec:
+  selector: { app: dashboard }
+  ports: [{ port: 80, targetPort: 80 }]
+---
+# Envoy edge proxy, configured from the same envoy.yaml used locally
+# (create with: kubectl -n payments create configmap envoy-config --from-file=deploy/envoy/envoy.yaml)
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: envoy, namespace: payments }
+spec:
+  replicas: 2
+  selector: { matchLabels: { app: envoy } }
+  template:
+    metadata: { labels: { app: envoy } }
+    spec:
+      containers:
+        - name: envoy
+          image: envoyproxy/envoy:v1.31-latest
+          ports: [{ containerPort: 8000 }]
+          volumeMounts: [{ name: cfg, mountPath: /etc/envoy }]
+      volumes: [{ name: cfg, configMap: { name: envoy-config } }]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: envoy
+  namespace: payments
+  annotations:
+    service.beta.kubernetes.io/aws-load-balancer-type: external
+    service.beta.kubernetes.io/aws-load-balancer-scheme: internal
+    service.beta.kubernetes.io/aws-load-balancer-nlb-target-type: ip
+spec:
+  type: LoadBalancer
+  selector: { app: envoy }
+  ports: [{ port: 8000, targetPort: 8000 }]
