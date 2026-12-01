@@ -1,5 +1,5 @@
 # One Dockerfile for all Go services:  docker build --build-arg SERVICE=ledger .
-FROM golang:1.24 AS build
+FROM golang:1.26 AS build
 ARG SERVICE
 WORKDIR /src
 COPY go.mod go.sum* ./
